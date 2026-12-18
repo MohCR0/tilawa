@@ -98,6 +98,10 @@ footer a{color:var(--muted)}
       <div class="f"><label for="to">إلى آية</label><input id="to" type="number" inputmode="numeric" min="1" value="7"></div>
     </div>
     <div class="f"><label for="reciter">القارئ</label><select id="reciter"></select></div>
+    <div class="f">
+      <label for="gap">فاصل إضافي بين الآيات: <span id="gapv">0.00</span> ثانية</label>
+      <input id="gap" type="range" min="0" max="100" value="0">
+    </div>
     <div class="f" id="bismWrap" hidden>
       <label class="chk"><input type="checkbox" id="bism"> إضافة البسملة قبل الآية الأولى</label>
       <p class="hint">إن سمعت البسملة مكررة في الفيديو فأطفئ هذا الخيار.</p>
@@ -160,7 +164,7 @@ footer a{color:var(--muted)}
     النص: المصحف العثماني عبر <a href="https://alquran.cloud" target="_blank" rel="noopener">alquran.cloud</a>.
     الصوت: <a href="https://alquran.cloud/cdn" target="_blank" rel="noopener">islamic.network</a> و
     <a href="https://everyayah.com" target="_blank" rel="noopener">everyayah.com</a>.
-    تلاوات القرّاء محفوظة لأصحابها، فاذكر القارئ عند النشر.
+    تلاوات القرّاء محفوظة لأصحابها، فاذكر القارئ عند النشر.<br>الإصدار 3
   </footer>
 </div>
 <video id="bgv" muted loop playsinline preload="auto"></video>
@@ -184,10 +188,18 @@ const EVERYAYAH = {
   'ar.abdulbasitmurattal':'Abdul_Basit_Murattal_64kbps','ar.abdurrahmaansudais':'Abdurrahmaan_As-Sudais_192kbps',
   'ar.saoodshuraym':'Saood_ash-Shuraym_128kbps','ar.mahermuaiqly':'MaherAlMuaiqly128kbps','ar.hudhaify':'Hudhaify_128kbps',
   'ar.shaatree':'Abu_Bakr_Ash-Shaatree_128kbps','ar.muhammadayyoub':'Muhammad_Ayyoub_128kbps',
-  'ar.ahmedajamy':'Ahmed_ibn_Ali_al-Ajamy_128kbps','ar.hanirifai':'Hani_Rifai_192kbps'
+  'ar.ahmedajamy':'ahmed_ibn_ali_al_ajamy_128kbps','ar.hanirifai':'Hani_Rifai_192kbps'
 };
+/* قرّاء من everyayah.com فقط، المعرّف ea:اسم_المجلد */
+const EXTRA_RECITERS = [
+  ['ea:Ali_Jaber_64kbps','علي عبد الله جابر'],
+  ['ea:Husary_Muallim_128kbps','الحصري (المعلّم)'],
+  ['ea:Minshawy_Mujawwad_192kbps','المنشاوي (مجوّد)'],
+  ['ea:Abdul_Basit_Mujawwad_128kbps','عبد الباسط عبد الصمد (مجوّد)']
+];
 
-const LH = 1.85, LEAD = 0.7, GAP = 0.3, TAIL = 0.9, MAX_AYAT = 40;
+const LH = 1.85, LEAD = 0.7, TAIL = 0.9, MAX_AYAT = 30;
+const gapSec = () => (+$('gap').value) / 100;
 const $ = (id) => document.getElementById(id);
 const cv = $('cv'), cx = cv.getContext('2d'), bgv = $('bgv');
 const mctx = document.createElement('canvas').getContext('2d');
@@ -250,8 +262,14 @@ async function getSurahText(n) {
 async function getSurahAudio(n, ed) {
   const key = n + '|' + ed;
   if (S.audio[key]) return S.audio[key];
-  const j = await fetchJson(`${API}/surah/${n}/${ed}`);
   const map = {};
+  if (ed.startsWith('ea:')) {
+    const folder = ed.slice(3);
+    for (let a = 1; a <= COUNTS[n - 1]; a++) map[a] = [`https://everyayah.com/data/${folder}/${pad3(n)}${pad3(a)}.mp3`];
+    S.audio[key] = map;
+    return map;
+  }
+  const j = await fetchJson(`${API}/surah/${n}/${ed}`);
   j.data.ayahs.forEach((a) => {
     const urls = [a.audio].concat(a.audioSecondary || []);
     if (EVERYAYAH[ed]) urls.push(`https://everyayah.com/data/${EVERYAYAH[ed]}/${pad3(n)}${pad3(a.numberInSurah)}.mp3`);
@@ -277,13 +295,38 @@ async function loadBuf(urls) {
   throw err || new Error('audio');
 }
 function trimInfo(buf) {
-  const ch = buf.getChannelData(0), th = 0.012;
+  /* يقصّ الصمت الرقمي فقط ويُبقي ذيل الصوت الطبيعي كما سُجّل */
+  const ch = buf.getChannelData(0), sr = buf.sampleRate;
   let s = 0, e = ch.length - 1;
-  while (s < e && Math.abs(ch[s]) < th) s++;
-  while (e > s && Math.abs(ch[e]) < th) e--;
-  s = Math.max(0, s - Math.floor(buf.sampleRate * 0.04));
-  e = Math.min(ch.length - 1, e + Math.floor(buf.sampleRate * 0.14));
-  return { off: s / buf.sampleRate, dur: Math.max(0.2, (e - s) / buf.sampleRate) };
+  while (s < e && Math.abs(ch[s]) < 0.0015) s++;
+  while (e > s && Math.abs(ch[e]) < 0.0008) e--;
+  s = Math.max(0, s - Math.floor(sr * 0.03));
+  e = Math.min(ch.length, e + Math.floor(sr * 0.06));
+  return { s, e };
+}
+/* يدمج كل الآيات في مقطع صوتي واحد متصل، فيُشغَّل بمصدر واحد دون أي قطع بين الآيات */
+function mergeAudio(items, gap) {
+  const A = S.actx, sr = A.sampleRate, g = Math.round(gap * sr);
+  const chs = Math.max(...items.map((i) => i.buf.numberOfChannels));
+  const total = items.reduce((a, i) => a + (i.e - i.s), 0) + g * (items.length - 1);
+  const out = A.createBuffer(chs, Math.max(1, total), sr);
+  const fade = Math.floor(sr * 0.005);
+  let pos = 0;
+  for (const it of items) {
+    const n = it.e - it.s;
+    for (let c = 0; c < chs; c++) {
+      const src = it.buf.getChannelData(Math.min(c, it.buf.numberOfChannels - 1));
+      const dst = out.getChannelData(c);
+      for (let k = 0; k < n; k++) {
+        let v = src[it.s + k];
+        if (k < fade) v *= k / fade; else if (k > n - fade) v *= (n - k) / fade;
+        dst[pos + k] = v;
+      }
+    }
+    it.start = pos / sr;
+    pos += n + g;
+  }
+  return out;
 }
 
 /* ---------- text layout on canvas ---------- */
@@ -335,18 +378,15 @@ function itemWords(it) {
   if (it.num && $('nums').checked) w.push('\u06DD' + toAr(it.num));
   return w;
 }
-function buildTimeline(items) {
-  let t = LEAD;
-  const plays = [], segs = [];
+function buildTimeline(items, merged) {
+  const segs = [];
   for (const it of items) {
-    plays.push({ buf: it.buf, off: it.off, dur: it.dur, at: t });
     const chunks = chunkify(itemWords(it));
     const totalChars = chunks.reduce((a, c) => a + c.chars, 0) || 1;
-    let ct = t;
+    let ct = LEAD + it.start;
     chunks.forEach((c) => { const d = it.dur * c.chars / totalChars; segs.push({ lines: c.lines, size: c.size, start: ct }); ct += d; });
-    t += it.dur + GAP;
   }
-  return { plays, segs, total: t - GAP + TAIL };
+  return { segs, total: LEAD + merged.duration + TAIL };
 }
 
 /* ---------- drawing ---------- */
@@ -367,17 +407,18 @@ function drawFrame(segs, total, t) {
   for (let i = 0; i < segs.length; i++) if (segs[i].start <= t) idx = i;
   if (idx >= 0) {
     const g = segs[idx];
-    let a = clamp((t - g.start) / 0.3, 0, 1);
+    let a = clamp((t - g.start) / 0.25, 0, 1);
     if (idx === segs.length - 1) a *= clamp((total - t) / 0.4, 0, 1);
+    else a *= clamp((segs[idx + 1].start - t) / 0.2, 0, 1);
     const lh = g.size * LH, top = H * 0.47 - (g.lines.length * lh) / 2 + lh / 2;
     cx.globalAlpha = a;
     cx.font = `${g.size}px "Amiri Quran", serif`;
     cx.fillStyle = S.color;
-    cx.shadowColor = 'rgba(0,0,0,.55)'; cx.shadowBlur = g.size * 0.12;
+    if (S.bgType !== 'black') { cx.shadowColor = 'rgba(0,0,0,.6)'; cx.shadowOffsetY = Math.round(g.size * 0.03); }
     g.lines.forEach((ln, i) => cx.fillText(ln, W / 2, top + i * lh));
   }
   if ($('foot').checked && S.meta.label) {
-    cx.shadowBlur = 0;
+    cx.shadowColor = 'transparent';
     cx.globalAlpha = 0.72 * clamp(t / 0.5, 0, 1) * (t > total - 0.4 ? clamp((total - t) / 0.4, 0, 1) : 1);
     cx.fillStyle = S.color;
     cx.font = `500 ${Math.round(W * 0.042)}px "IBM Plex Sans Arabic", sans-serif`;
@@ -415,12 +456,15 @@ async function drawStill() {
 /* ---------- prepare data ---------- */
 async function prepare() {
   const surah = +$('surah').value, from = +$('from').value, to = +$('to').value, ed = $('reciter').value;
+  const useBism = $('bism').checked && !$('bismWrap').hidden, gap = (+$('gap').value) / 100;
   if (to - from + 1 > MAX_AYAT) throw new Error(`الحد الأقصى ${toAr(MAX_AYAT)} آية للمقطع الواحد. قلّل عدد الآيات.`);
+  const key = [surah, from, to, ed, useBism, gap].join('|');
+  if (S.prep && S.prep.key === key) return S.prep;
   setStatus('جارٍ جلب الآيات…');
   const texts = await getSurahText(surah);
   const aud = await getSurahAudio(surah, ed);
   const list = [];
-  if ($('bism').checked && !$('bismWrap').hidden) {
+  if (useBism) {
     const t1 = await getSurahText(1), a1 = await getSurahAudio(1, ed);
     list.push({ text: t1[0].text, num: null, urls: a1[1] });
   }
@@ -430,17 +474,22 @@ async function prepare() {
     list.push({ text: tx.text, num: n, urls: aud[n] });
   }
   let done = 0;
-  const run = async (it) => {
+  const load = async (it) => {
     it.buf = await loadBuf(it.urls);
     Object.assign(it, trimInfo(it.buf));
     done++; setStatus(`جارٍ تحميل الصوت ${toAr(done)} / ${toAr(list.length)}`); setProgress(done / list.length);
   };
   for (let i = 0; i < list.length; i += 4) {
     if (S.cancel) throw new Error('cancel');
-    await Promise.all(list.slice(i, i + 4).map(run));
+    await Promise.all(list.slice(i, i + 4).map(load));
   }
+  setStatus('جارٍ ربط الآيات في مقطع صوتي متصل…');
+  const merged = mergeAudio(list, gap);
+  list.forEach((it) => { it.dur = (it.e - it.s) / merged.sampleRate; delete it.buf; });
+  S.bufs.clear();
+  S.prep = { key, items: list, merged };
   setProgress(0);
-  return list;
+  return S.prep;
 }
 
 /* ---------- play / record ---------- */
@@ -483,13 +532,13 @@ async function run(mode) {
   S.running = true; S.cancel = false; ui(true); hideResult();
   const nodes = []; let rec = null, wake = null, raf = 0;
   try {
-    const items = await prepare();
+    const prep = await prepare();
     if (S.cancel) throw new Error('cancel');
     await fontsReady;
     const q = +$('quality').value;
     if (mode === 'export') { cv.width = q; cv.height = Math.round(q * 16 / 9); } else { cv.width = 540; cv.height = 960; }
     refreshMeta();
-    const tl = buildTimeline(items);
+    const tl = buildTimeline(prep.items, prep.merged);
     setStatus(`مدة المقطع ${toAr(Math.round(tl.total))} ثانية`);
     const A = S.actx;
     const out = mode === 'export' ? A.createMediaStreamDestination() : null;
@@ -503,14 +552,11 @@ async function run(mode) {
     }
     if (S.bgType === 'video' && S.hasVideo) { try { bgv.currentTime = 0; await bgv.play(); } catch (e) {} }
     const t0 = A.currentTime + 0.35;
-    for (const p of tl.plays) {
-      const src = A.createBufferSource(), g = A.createGain(), at = t0 + p.at;
-      src.buffer = p.buf;
-      g.gain.setValueAtTime(0, at); g.gain.linearRampToValueAtTime(1, at + 0.02);
-      g.gain.setValueAtTime(1, at + Math.max(0.03, p.dur - 0.06)); g.gain.linearRampToValueAtTime(0, at + p.dur);
-      src.connect(g); g.connect(out || A.destination);
-      src.start(at, p.off, p.dur); nodes.push(src);
-    }
+    const src = A.createBufferSource();
+    src.buffer = prep.merged;
+    src.connect(out || A.destination);
+    src.start(t0 + LEAD);
+    nodes.push(src);
     if (rec) rec.start(500);
     await new Promise((res) => {
       const tick = () => {
@@ -532,7 +578,7 @@ async function run(mode) {
     } else { setStatus('انتهت المعاينة.'); }
   } catch (e) {
     if (e.message === 'cancel') setStatus('تم الإيقاف.');
-    else setStatus(/الحد الأقصى|تعذّر|تأكد/.test(e.message) ? e.message : 'تعذّر تحميل الآيات أو الصوت. تحقق من الإنترنت وجرّب قارئاً آخر.', 'err');
+    else setStatus(/الحد الأقصى|تعذّر العثور|تأكد/.test(e.message) ? e.message : ($('reciter').value.startsWith('ea:') ? 'تعذّر تحميل صوت هذا القارئ من everyayah.com. جرّب قارئاً آخر وأخبر Claude بما ظهر.' : 'تعذّر تحميل الآيات أو الصوت. تحقق من الإنترنت وجرّب قارئاً آخر.'), 'err');
   } finally {
     cancelAnimationFrame(raf);
     nodes.forEach((n) => { try { n.stop(); } catch (e) {} });
@@ -559,7 +605,7 @@ async function loadRecitersDynamic() {
     if (all.length < 3) return;
     const pref = FALLBACK_RECITERS.map((x) => x[0]);
     all.sort((a, b) => { const ia = pref.indexOf(a[0]), ib = pref.indexOf(b[0]); return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib); });
-    fillReciters(all, $('reciter').value);
+    fillReciters(EXTRA_RECITERS.concat(all), $('reciter').value);
     scheduleStill();
   } catch (e) {}
 }
@@ -585,7 +631,8 @@ function setBg(type) {
   scheduleStill();
 }
 
-fillSurahs(); fillReciters(FALLBACK_RECITERS); onSurah(true); loadRecitersDynamic();
+fillSurahs(); fillReciters(EXTRA_RECITERS.concat(FALLBACK_RECITERS)); onSurah(true); loadRecitersDynamic();
+$('gap').addEventListener('input', () => { $('gapv').textContent = (+$('gap').value / 100).toFixed(2); });
 
 $('surah').addEventListener('change', () => { onSurah(true); scheduleStill(); });
 $('from').addEventListener('change', () => { clampRange('from'); scheduleStill(); });
@@ -625,7 +672,11 @@ document.addEventListener('visibilitychange', () => {
 });
 
 drawStill();
-if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !S.running) location.reload(); });
+}
 })();
 </script>
 </body>
